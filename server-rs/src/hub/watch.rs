@@ -295,6 +295,7 @@ impl Hub {
                     frame["by"] = by;
                 }
                 self.send_to_agent(&machine_id, &frame);
+                self.audit_decision(&access, &machine_id, &req.run_id, &d.request_id, d.allow);
                 self.settle_tool_request(&req.run_id, Some(d.request_id));
             }
             Outcome::Input(text) => {
@@ -315,6 +316,8 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&req.run_id, turn);
+                let size = turn_size(Some(&text), None, None);
+                self.audit_input(&access, &machine_id, &req.run_id, Some(size));
                 self.note_user_text(&req.run_id, &text);
             }
         }

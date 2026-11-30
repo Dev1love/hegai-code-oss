@@ -6047,6 +6047,83 @@ fn a_members_folder_is_audited_with_actor_cwd_and_name() {
     assert_eq!(row["metadata"]["path"], "newdir");
 }
 
+/// «Who started this, and who typed that?» A teammate's start, each turn
+/// they type and each tool answer land in the team's audit log with the
+/// actor, the run and the folder — and never with what they typed.
+#[test]
+fn a_members_start_input_and_tool_answer_are_audited_without_the_text() {
+    let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+    seat_as_team_member(&mut hub);
+    hub.new_session(
+        UI_CONN,
+        &json!({"machineId":"machine-1","cwd":"/repo/app","message":"first prompt"}),
+    );
+    let run_id = hub.runs.keys().next().expect("the run starts").clone();
+    hub.on_ui_msg(
+        UI_CONN,
+        json!({"type":"input","runId":run_id,"text":"typed secret 12345"}),
+    );
+    hub.on_ui_msg(
+        UI_CONN,
+        json!({"type":"tool_decision","runId":run_id,"requestId":"req-9","allow":true}),
+    );
+
+    let wid = hub.ui_access[&UI_CONN].workspace_id.clone();
+    let events = hub.workspaces.audit_events("mate", &wid).unwrap();
+    let row = |action: &str| {
+        events
+            .iter()
+            .find(|e| e["action"] == action)
+            .unwrap_or_else(|| panic!("{action} is audited"))
+            .clone()
+    };
+    let started = row("session.started");
+    assert_eq!(started["actorUserId"], "owner");
+    assert_eq!(started["targetId"], run_id.as_str());
+    assert_eq!(started["metadata"]["machineId"], "machine-1");
+    assert_eq!(started["metadata"]["cwd"], "/repo/app");
+    let input = row("run.input");
+    assert_eq!(input["actorUserId"], "owner");
+    assert_eq!(input["metadata"]["chars"], 18);
+    let decision = row("run.tool_decision");
+    assert_eq!(decision["metadata"]["requestId"], "req-9");
+    assert_eq!(decision["metadata"]["allow"], true);
+    assert_eq!(
+        decision["metadata"]["pending"], false,
+        "an answer to a request the run was not waiting on says so"
+    );
+    let all = serde_json::to_string(&events).unwrap();
+    assert!(
+        !all.contains("typed secret"),
+        "the turn's text stays out of the log"
+    );
+    assert!(!all.contains("first prompt"), "so does the first prompt");
+}
+
+/// A first message may ride the open itself: it is a typed turn, so it is
+/// audited like one; an open without a message types nothing.
+#[test]
+fn a_message_sent_with_the_open_is_audited_as_a_turn() {
+    let turns = |v: Value| {
+        let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+        hub.open_run(UI_CONN, &v, false);
+        assert_eq!(hub.runs.len(), 1, "the session opens");
+        hub.workspaces
+            .audit_events("owner", "personal:owner")
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["action"] == "run.input")
+            .collect::<Vec<_>>()
+    };
+    assert!(turns(json!({"machineId":"machine-1","sessionId":"session-1"})).is_empty());
+    let rows =
+        turns(json!({"machineId":"machine-1","sessionId":"session-1","message":"resume it"}));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["metadata"]["sessionId"], "session-1");
+    assert_eq!(rows[0]["metadata"]["chars"], 9);
+    assert!(!serde_json::to_string(&rows).unwrap().contains("resume it"));
+}
+
 /// A share with a list (`project_share_members`) is closed to a workspace
 /// member who is not on it — start, files, transcripts — and opens, as a room
 /// where the device owner's sessions show too, for one who is. An empty list
@@ -9493,6 +9570,18 @@ fn plaintext_input_to_a_private_machine_is_refused_and_sealed_input_is_forwarded
         .expect("the other screens get the sender's turn envelope");
     assert_eq!(turn["e2e"], envelope("turn"));
     assert_eq!(turn["text"], "");
+    // The sealed turn is audited as one, with no size the hub cannot know; the
+    // refused plaintext left no row.
+    let rows: Vec<Value> = hub
+        .workspaces
+        .audit_events("owner", "personal:owner")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e["action"] == "run.input")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["metadata"]["sealed"], true);
+    assert!(rows[0]["metadata"].get("chars").is_none());
     assert!(!hub
         .runs
         .get(&run_id)
@@ -9899,6 +9988,38 @@ mod watch_push {
 
     fn sent_to_agent(rx: &mut Receiver<String>, ty: &str) -> Option<Value> {
         drain(rx).into_iter().find(|m| m["type"] == ty)
+    }
+
+    /// An answer or a reply from a push or a watch has no socket behind it; it
+    /// leaves the same audit rows, under the person who tapped.
+    #[test]
+    fn push_answers_and_replies_are_audited_like_typed_ones() {
+        let (mut hub, _agent_rx, run_id) = watch_hub();
+        ask(&mut hub, &run_id, "req-1", "Bash", json!({"command":"ls"}));
+        let r = req(&hub, &run_id, "allow", None);
+        hub.handle_push_action(r).unwrap();
+        let mut r = req(&hub, &run_id, "reply", None);
+        r.text = Some("carry on".into());
+        hub.handle_push_action(r).unwrap();
+
+        let events = hub
+            .workspaces
+            .audit_events("owner", "personal:owner")
+            .unwrap();
+        let row = |action: &str| {
+            events
+                .iter()
+                .find(|e| e["action"] == action)
+                .unwrap_or_else(|| panic!("{action} is audited"))
+        };
+        let decision = row("run.tool_decision");
+        assert_eq!(decision["actorUserId"], "owner");
+        assert_eq!(decision["targetId"], run_id.as_str());
+        assert_eq!(decision["metadata"]["requestId"], "req-1");
+        assert_eq!(decision["metadata"]["allow"], true);
+        assert_eq!(decision["metadata"]["pending"], true);
+        assert_eq!(row("run.input")["metadata"]["chars"], 8);
+        assert!(!serde_json::to_string(&events).unwrap().contains("carry on"));
     }
 
     #[test]

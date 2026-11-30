@@ -5490,8 +5490,17 @@ impl Hub {
             files.as_ref(),
         );
 
+        // A message may ride the open itself: it is a typed turn like any other.
+        let sealed = sealed_turn(v);
+        let typed = if sealed.is_some() {
+            Some(None)
+        } else {
+            let size = turn_size(message.as_deref(), images.as_ref(), files.as_ref());
+            let has_text = message.as_deref().is_some_and(|m| !m.trim().is_empty());
+            (has_text || size.1 > 0 || size.2 > 0).then_some(Some(size))
+        };
         let spec = ResumeSpec {
-            sealed: sealed_turn(v),
+            sealed,
             machine_id: machine_id.clone(),
             session_id: session_id.clone(),
             message,
@@ -5522,6 +5531,9 @@ impl Hub {
                 &session_id,
                 json!({"machineId": machine_id, "runId": run_id}),
             );
+        }
+        if let (Some(size), Some(access)) = (typed, self.ui_access.get(&conn)) {
+            self.audit_input(access, &machine_id, &run_id, size);
         }
     }
 
@@ -5978,28 +5990,33 @@ impl Hub {
 
     fn audit_ui(&self, conn: ConnId, action: &str, kind: &str, target: &str, meta: Value) {
         if let Some(access) = self.ui_access.get(&conn) {
-            // What someone does on their OWN machine goes to their personal
-            // log, whichever workspace the socket landed in. A team owner
-            // reads the team log in full (`audit_events`), not root by root,
-            // so routing by "is the machine shared here" would leak a private
-            // cwd or session id from outside the shared root. This is where
-            // these rows always went for anyone who landed in «Моя работа»;
-            // teammates' actions on a shared machine still go to the team.
-            let own_machine = meta
-                .get("machineId")
-                .and_then(Value::as_str)
-                .and_then(|m| self.workspaces.device_owner(m).ok().flatten())
-                .is_some_and(|owner| owner == access.user_id);
-            let workspace = own_machine
-                .then(|| self.workspaces.personal_workspace_of(&access.user_id))
-                .flatten()
-                .unwrap_or_else(|| access.workspace_id.clone());
-            if let Err(e) =
-                self.workspaces
-                    .audit(&workspace, &access.user_id, action, kind, target, &meta)
-            {
-                eprintln!("[hub] audit {action} failed: {e}");
-            }
+            self.audit_as(access, action, kind, target, meta);
+        }
+    }
+
+    /// `audit_ui` for a person without a socket (a push or watch action).
+    fn audit_as(&self, access: &UiAccess, action: &str, kind: &str, target: &str, meta: Value) {
+        // What someone does on their OWN machine goes to their personal
+        // log, whichever workspace the socket landed in. A team owner
+        // reads the team log in full (`audit_events`), not root by root,
+        // so routing by "is the machine shared here" would leak a private
+        // cwd or session id from outside the shared root. This is where
+        // these rows always went for anyone who landed in «Моя работа»;
+        // teammates' actions on a shared machine still go to the team.
+        let own_machine = meta
+            .get("machineId")
+            .and_then(Value::as_str)
+            .and_then(|m| self.workspaces.device_owner(m).ok().flatten())
+            .is_some_and(|owner| owner == access.user_id);
+        let workspace = own_machine
+            .then(|| self.workspaces.personal_workspace_of(&access.user_id))
+            .flatten()
+            .unwrap_or_else(|| access.workspace_id.clone());
+        if let Err(e) =
+            self.workspaces
+                .audit(&workspace, &access.user_id, action, kind, target, &meta)
+        {
+            eprintln!("[hub] audit {action} failed: {e}");
         }
     }
 
@@ -6089,6 +6106,15 @@ impl Hub {
             self.machine_offers_bypass(&machine_id, source.as_deref()),
         );
         let (owner_user_id, owner_name) = self.ui_owner(conn);
+        // Who started what, where and in which mode — the question a team owner
+        // asks after the fact. The prompt itself stays in the transcript only.
+        let started = json!({
+            "machineId": machine_id,
+            "cwd": cwd,
+            "source": source,
+            "permissionMode": permission_mode,
+            "model": model,
+        });
         let spec = SpawnSpec {
             sealed: sealed_turn(v),
             machine_id,
@@ -6111,9 +6137,64 @@ impl Hub {
             attach: Some(conn),
             run_by: self.ui_run_by(conn),
         };
-        if let Err(message) = self.spawn_session(spec) {
-            self.send_to(conn, &json!({"type":"error","message":message}));
+        match self.spawn_session(spec) {
+            Ok(run_id) => self.audit_ui(conn, "session.started", "run", &run_id, started),
+            Err(message) => self.send_to(conn, &json!({"type":"error","message":message})),
         }
+    }
+
+    /// One audit row per turn typed into a run: who, which run and session,
+    /// how much — never the text, which lives in the transcript. `size` is
+    /// (characters, images, files); `None` = a sealed turn the hub cannot read.
+    fn audit_input(
+        &self,
+        access: &UiAccess,
+        machine_id: &str,
+        run_id: &str,
+        size: Option<(usize, usize, usize)>,
+    ) {
+        let session_id = self.runs.get(run_id).map(|r| r.session_id.as_str());
+        let mut meta = json!({
+            "machineId": machine_id,
+            "sessionId": session_id.unwrap_or_default(),
+        });
+        match size {
+            Some((chars, images, files)) => {
+                meta["chars"] = json!(chars);
+                meta["images"] = json!(images);
+                meta["files"] = json!(files);
+            }
+            None => meta["sealed"] = json!(true),
+        }
+        self.audit_as(access, "run.input", "run", run_id, meta);
+    }
+
+    /// One audit row per answer to a tool card: any viewer who may drive the
+    /// run may answer, so who allowed a command is worth a row of its own.
+    /// `pending` says whether the run was waiting on that very request.
+    fn audit_decision(
+        &self,
+        access: &UiAccess,
+        machine_id: &str,
+        run_id: &str,
+        request_id: &str,
+        allow: bool,
+    ) {
+        let run = self.runs.get(run_id);
+        let pending = run.and_then(|r| r.pending_request_id.as_deref()) == Some(request_id);
+        self.audit_as(
+            access,
+            "run.tool_decision",
+            "run",
+            run_id,
+            json!({
+                "machineId": machine_id,
+                "sessionId": run.map(|r| r.session_id.as_str()).unwrap_or_default(),
+                "requestId": request_id,
+                "allow": allow,
+                "pending": pending,
+            }),
+        );
     }
 
     /// Birth of a run, with every authorization question already settled.
@@ -6451,6 +6532,9 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
+                if let Some(access) = self.ui_access.get(&conn) {
+                    self.audit_input(access, &machine_id, &run_id, None);
+                }
             }
             "input" if self.machine_private(&machine_id) => {
                 if v.get("text")
@@ -6496,6 +6580,14 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
+                if let Some(access) = self.ui_access.get(&conn) {
+                    let size = turn_size(
+                        v.get("text").and_then(Value::as_str),
+                        input.get("images"),
+                        input.get("files"),
+                    );
+                    self.audit_input(access, &machine_id, &run_id, Some(size));
+                }
                 if let Some(text) = v.get("text").and_then(Value::as_str) {
                     self.note_user_text(&run_id, text);
                 }
@@ -6555,6 +6647,15 @@ impl Hub {
                     decision["by"] = by;
                 }
                 self.send_to_agent(&machine_id, &decision);
+                if let Some(access) = self.ui_access.get(&conn) {
+                    self.audit_decision(
+                        access,
+                        &machine_id,
+                        &run_id,
+                        v.get("requestId").and_then(Value::as_str).unwrap_or(""),
+                        v.get("allow").and_then(Value::as_bool).unwrap_or(false),
+                    );
+                }
                 // Forget the pending approval and tell the other viewers.
                 self.settle_tool_request(&run_id, v.field_string("requestId"));
             }

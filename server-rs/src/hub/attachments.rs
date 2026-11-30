@@ -8,6 +8,19 @@ use super::*;
 pub(super) const USER_TURN_TEXT_MAX: usize = 16 * 1024;
 /// Most file names a `user_turn` lists.
 const USER_TURN_FILES_MAX: usize = 20;
+/// How much a typed turn carries, for the audit log: (characters, images, files).
+pub(super) fn turn_size(
+    text: Option<&str>,
+    images: Option<&Value>,
+    files: Option<&Value>,
+) -> (usize, usize, usize) {
+    let count = |v: Option<&Value>| v.and_then(Value::as_array).map_or(0, Vec::len);
+    (
+        text.map_or(0, |t| t.chars().count()),
+        count(images),
+        count(files),
+    )
+}
 
 /// The `user_turn` frame for what a person just handed a run — or `None` when
 /// they handed it nothing (a bare resume). Built from the SANITIZED
