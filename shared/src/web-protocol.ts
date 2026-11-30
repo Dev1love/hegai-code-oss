@@ -393,10 +393,12 @@ export const ProjectShare = z.object({
    * Which sessions inside this root a control-share member sees. 'team'
    * (default, the employee model) = only sessions started by other members —
    * the device owner's own work stays private. 'everyone' = every session under
-   * the root, the owner's included (a community team on one sandbox). Absent =
-   * 'team'.
+   * the root, the owner's included (a community team on one sandbox). 'own' =
+   * each member sees only the sessions they started themselves, not a
+   * teammate's and not the owner's (a team whose members must not read each
+   * other's work). Absent = 'team'.
    */
-  visibility: z.enum(['team', 'everyone']).optional(),
+  visibility: z.enum(['team', 'everyone', 'own']).optional(),
   /**
    * The people this share is limited to. Absent = the whole team (as before);
    * present = only these workspace members (plus the workspace owner and the

@@ -122,6 +122,12 @@ pub struct MachineAccess {
     /// on one sandbox). Empty for the employee model, where the owner's work
     /// stays private. Only meaningful when `owner_scoped`.
     pub open_roots: Vec<String>,
+    /// Subset of `roots` shared with `visibility='own'`: inside these a
+    /// member sees only the sessions they started themselves — not the
+    /// device owner's, not a teammate's. The most private rule wins: a cwd
+    /// inside an own root is judged by it even when a broader `team` or
+    /// `everyone` share also covers it. Only meaningful when `owner_scoped`.
+    pub own_roots: Vec<String>,
     /// Where a viewer without full control may START sessions and read files:
     /// every share root for a member, only the shares they are listed on for a
     /// workspace owner or manager (`WorkspaceStore::machine_access`).
@@ -321,20 +327,33 @@ pub(crate) fn restricted_path_denied(path: &str, denied: &[String], reopen: &[St
     }
 }
 
-/// Whether a session is visible to a viewer with the given machine access.
+/// Whether a session is visible to `viewer` with the given machine access.
 /// - full control (`can_control`) or non-owner-scoped access → everything;
-/// - owner-scoped (control-share member) → every session under an
-///   `open_roots` entry (an `everyone` share), else only sessions owned by a
+/// - owner-scoped (control-share member) → under an `own_roots` entry (an
+///   `own` share) only the viewer's own sessions; else every session under an
+///   `open_roots` entry (an `everyone` share); else only sessions owned by a
 ///   member who is NOT the device owner. Unowned (legacy) sessions outside an
-///   open root are therefore hidden.
+///   open root are therefore hidden. With an own root on the machine, a
+///   session whose folder is unknown is the viewer's or nobody's.
 pub fn session_visible(
     access: &MachineAccess,
+    viewer: &str,
     session_owner: Option<&str>,
     device_owner: Option<&str>,
     cwd: Option<&str>,
 ) -> bool {
     if access.can_control || !access.owner_scoped {
         return true;
+    }
+    let in_own_root = match cwd {
+        Some(cwd) => access
+            .own_roots
+            .iter()
+            .any(|root| path_is_within(cwd, root)),
+        None => !access.own_roots.is_empty(),
+    };
+    if in_own_root {
+        return session_owner == Some(viewer);
     }
     if cwd.is_some_and(|cwd| {
         access
@@ -2394,11 +2413,12 @@ impl WorkspaceStore {
             "view"
         };
         // `everyone` opens the owner's own sessions under this root to the
-        // team; `team` (the default) keeps them private, as today.
-        let visibility = if visibility == "everyone" {
-            "everyone"
-        } else {
-            "team"
+        // team; `team` (the default) keeps them private, as today; `own` shows
+        // each member only the sessions they started themselves.
+        let visibility = match visibility {
+            "everyone" => "everyone",
+            "own" => "own",
+            _ => "team",
         };
         let id = Uuid::new_v4().to_string();
         let now = now_ms();
@@ -2657,10 +2677,11 @@ impl WorkspaceStore {
                 .map_err(|_| "workspace database lock poisoned".to_string())?;
             // A share with a list admits only the people on it, and for them it
             // is a team room: everyone listed sees everyone's sessions, the
-            // device owner's included — so it counts as `everyone`.
+            // device owner's included — so it counts as `everyone`, unless
+            // the owner chose `own`, which stays private on a list too.
             let acl = share_acl_clause("p", "?3");
             let mut stmt = conn
-                .prepare(&format!("SELECT p.root,CASE WHEN p.restricted=1 THEN 'everyone' ELSE p.visibility END FROM project_shares p WHERE p.workspace_id=?1 AND p.machine_id=?2 AND p.access='control' AND {acl}"))
+                .prepare(&format!("SELECT p.root,CASE WHEN p.visibility='own' THEN 'own' WHEN p.restricted=1 THEN 'everyone' ELSE p.visibility END FROM project_shares p WHERE p.workspace_id=?1 AND p.machine_id=?2 AND p.access='control' AND {acl}"))
                 .map_err(db_err)?;
             let shares: Vec<(String, String)> = stmt
                 .query_map(
@@ -2678,6 +2699,11 @@ impl WorkspaceStore {
                 .filter(|(_, visibility)| visibility == "everyone")
                 .map(|(root, _)| root.clone())
                 .collect();
+            let own_roots: Vec<String> = shares
+                .iter()
+                .filter(|(_, visibility)| visibility == "own")
+                .map(|(root, _)| root.clone())
+                .collect();
             let roots: Vec<String> = shares.into_iter().map(|(root, _)| root).collect();
             return Ok(MachineAccess {
                 can_view: true,
@@ -2686,6 +2712,7 @@ impl WorkspaceStore {
                 owner_scoped: true,
                 roots: Some(roots),
                 open_roots,
+                own_roots,
                 ..MachineAccess::default()
             });
         }
@@ -2853,6 +2880,7 @@ impl WorkspaceStore {
             owner_scoped: true,
             roots: Some(roots.clone()),
             open_roots: roots.clone(),
+            own_roots: Vec::new(),
             start_roots: roots.clone(),
             denied_roots: closed.clone(),
             unlisted_roots: closed,
@@ -3945,14 +3973,27 @@ mod tests {
         };
         let dev = Some("owner");
         // Owner-scoped viewer: unowned hidden, device-owner hidden, member visible.
-        assert!(!session_visible(&control, None, dev, Some("/work")));
         assert!(!session_visible(
             &control,
+            "member",
+            None,
+            dev,
+            Some("/work")
+        ));
+        assert!(!session_visible(
+            &control,
+            "member",
             Some("owner"),
             dev,
             Some("/work")
         ));
-        assert!(session_visible(&control, Some("olya"), dev, Some("/work")));
+        assert!(session_visible(
+            &control,
+            "member",
+            Some("olya"),
+            dev,
+            Some("/work")
+        ));
         // Full control sees everything, including unowned.
         let full = MachineAccess {
             can_view: true,
@@ -3963,8 +4004,8 @@ mod tests {
             open_roots: Vec::new(),
             ..MachineAccess::default()
         };
-        assert!(session_visible(&full, None, dev, None));
-        assert!(session_visible(&full, Some("owner"), dev, None));
+        assert!(session_visible(&full, "member", None, dev, None));
+        assert!(session_visible(&full, "member", Some("owner"), dev, None));
     }
 
     /// An `everyone` share opens the owner's own sessions to the team — but
@@ -4019,33 +4060,175 @@ mod tests {
         // Under the open root the owner's own (and even unowned) sessions show.
         assert!(session_visible(
             &a,
+            "member",
             Some("owner"),
             dev,
             Some("/home/sb/work/app/src")
         ));
-        assert!(session_visible(&a, None, dev, Some("/home/sb/work/app")));
+        assert!(session_visible(
+            &a,
+            "member",
+            None,
+            dev,
+            Some("/home/sb/work/app")
+        ));
         // Under the team-visibility root the owner stays private, as today.
         assert!(!session_visible(
             &a,
+            "member",
             Some("owner"),
             dev,
             Some("/home/sb/work/private")
         ));
         assert!(session_visible(
             &a,
+            "member",
             Some("member"),
             dev,
             Some("/home/sb/work/private")
         ));
         // No cwd known: the owner rule decides.
-        assert!(!session_visible(&a, Some("owner"), dev, None));
+        assert!(!session_visible(&a, "member", Some("owner"), dev, None));
         // A sibling that merely shares a prefix is not inside the open root.
         assert!(!session_visible(
             &a,
+            "member",
             Some("owner"),
             dev,
             Some("/home/sb/work/app-two")
         ));
+    }
+    /// An `own` share is for a team whose members must not read each other's
+    /// work: inside it a member sees only the sessions they started — not a
+    /// teammate's, not the device owner's, not unowned ones — and it wins over
+    /// a broader share of the same folder.
+    #[test]
+    fn an_own_share_shows_a_member_only_their_own_sessions() {
+        let s = WorkspaceStore::open_memory();
+        s.ensure_user("owner", "o@x", Some("Owner")).unwrap();
+        s.ensure_user("member", "e@x", None).unwrap();
+        let w = s.create_organization("owner", "Team", "owner").unwrap();
+        let wid = w["workspaceId"].as_str().unwrap();
+        let invite = s.invite("owner", wid, "e@x", "member").unwrap();
+        s.accept_invitation("member", invite["token"].as_str().unwrap())
+            .unwrap();
+        s.register_legacy_device(
+            "owner",
+            &json!({"machineId":"box","name":"Box","os":"linux","agentVersion":"1"}),
+        )
+        .unwrap();
+        let own = s
+            .share_project(
+                "owner",
+                wid,
+                "box",
+                "/srv/work/desk",
+                "Desk",
+                "control",
+                "own",
+            )
+            .unwrap();
+        assert_eq!(own["visibility"], "own");
+        s.share_project(
+            "owner",
+            wid,
+            "box",
+            "/srv/work",
+            "Work",
+            "control",
+            "everyone",
+        )
+        .unwrap();
+        // An unknown value is still the private default, never something wider.
+        let odd = s
+            .share_project("owner", wid, "box", "/srv/other", "Other", "control", "all")
+            .unwrap();
+        assert_eq!(odd["visibility"], "team");
+
+        let member = s.ui_access("member", Some(wid), false).unwrap();
+        let a = s.machine_access(&member, "box").unwrap();
+        assert!(a.owner_scoped);
+        assert_eq!(a.own_roots, vec!["/srv/work/desk".to_string()]);
+        let dev = Some("owner");
+        let desk = Some("/srv/work/desk/app");
+        // Inside the own root: the viewer's sessions only.
+        assert!(session_visible(&a, "member", Some("member"), dev, desk));
+        assert!(!session_visible(&a, "member", Some("mate"), dev, desk));
+        assert!(!session_visible(&a, "member", Some("owner"), dev, desk));
+        assert!(!session_visible(&a, "member", None, dev, desk));
+        // The broader `everyone` share still opens the rest of its folder.
+        assert!(session_visible(
+            &a,
+            "member",
+            Some("owner"),
+            dev,
+            Some("/srv/work/site")
+        ));
+        // A sibling that merely shares a prefix is not inside the own root.
+        assert!(session_visible(
+            &a,
+            "member",
+            Some("mate"),
+            dev,
+            Some("/srv/work/desk-two")
+        ));
+        // No folder known while an own root exists: only the viewer's own.
+        assert!(!session_visible(&a, "member", Some("mate"), dev, None));
+        assert!(session_visible(&a, "member", Some("member"), dev, None));
+        // The device owner keeps full control and sees everything.
+        let owner = s.ui_access("owner", Some(wid), false).unwrap();
+        let oa = s.machine_access(&owner, "box").unwrap();
+        assert!(session_visible(&oa, "owner", Some("mate"), dev, desk));
+    }
+
+    /// A list on an `own` share narrows who may work there, but does not turn
+    /// it into a team room the way a list on a `team` share does.
+    #[test]
+    fn a_list_on_an_own_share_keeps_it_private() {
+        let s = WorkspaceStore::open_memory();
+        s.ensure_user("owner", "o@x", Some("Owner")).unwrap();
+        s.ensure_user("member", "e@x", None).unwrap();
+        let w = s.create_organization("owner", "Team", "owner").unwrap();
+        let wid = w["workspaceId"].as_str().unwrap();
+        let invite = s.invite("owner", wid, "e@x", "member").unwrap();
+        s.accept_invitation("member", invite["token"].as_str().unwrap())
+            .unwrap();
+        s.register_legacy_device(
+            "owner",
+            &json!({"machineId":"box","name":"Box","os":"linux","agentVersion":"1"}),
+        )
+        .unwrap();
+        let share = s
+            .share_project("owner", wid, "box", "/srv/desk", "Desk", "control", "own")
+            .unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            let id = share["projectShareId"].as_str().unwrap();
+            conn.execute(
+                "UPDATE project_shares SET restricted=1 WHERE project_share_id=?1",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_share_members VALUES(?1,'member','member',1)",
+                [id],
+            )
+            .unwrap();
+        }
+        let member = s.ui_access("member", Some(wid), false).unwrap();
+        let a = s.machine_access(&member, "box").unwrap();
+        assert!(a.can_start);
+        assert_eq!(a.own_roots, vec!["/srv/desk".to_string()]);
+        assert!(a.open_roots.is_empty());
+        for other in ["owner", "mate"] {
+            assert!(!session_visible(
+                &a,
+                "member",
+                Some(other),
+                Some("owner"),
+                Some("/srv/desk")
+            ));
+        }
     }
     /// Revoking has to actually turn the machine away. It used to only hide it
     /// from the UI, so an agent on the shared fleet token reconnected for hours

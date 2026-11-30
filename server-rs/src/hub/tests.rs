@@ -6163,6 +6163,72 @@ fn a_share_with_a_list_is_closed_to_the_unlisted_and_open_to_the_listed() {
     assert!(!hub.ui_can_view_session(UI_CONN, "machine-1", "session-1", Some("/repo")));
 }
 
+/// An `own` share keeps a member out of a teammate's session in the same
+/// folder — the list, the transcript and driving it all ride the one gate —
+/// while the session they started themselves stays theirs.
+#[test]
+fn an_own_share_hides_a_teammates_session_but_not_ones_own() {
+    let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+    hub.store
+        .record_machine(
+            &json!({"machineId":"machine-1","name":"Machine","os":"linux","agentVersion":"test"}),
+            now_ms(),
+        )
+        .unwrap();
+    hub.on_agent_msg(
+        AGENT_CONN,
+        json!({"type":"inventory","sessions":[session(None)],"complete":true}),
+    );
+    seat_as_team_member(&mut hub);
+    let set_owner = |hub: &mut Hub, owner: &str| {
+        hub.session_meta.insert(
+            "machine-1::session-1".into(),
+            SessionMeta {
+                owner_user_id: owner.into(),
+                category: None,
+                stage: None,
+                origin: None,
+            },
+        );
+    };
+    let listed = |hub: &Hub| {
+        hub.snapshot_for(UI_CONN)["machines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["sessions"].as_array())
+            .flatten()
+            .any(|s| s["sessionId"] == "session-1")
+    };
+
+    // A plain team share: a teammate's session is visible, as before.
+    set_owner(&mut hub, "pal");
+    assert!(hub.ui_can_view_session(UI_CONN, "machine-1", "session-1", Some("/repo")));
+    assert!(listed(&hub));
+
+    hub.workspaces
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE project_shares SET visibility='own' WHERE root='/repo'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        !hub.ui_can_view_session(UI_CONN, "machine-1", "session-1", Some("/repo")),
+        "a teammate's session is closed inside an own share"
+    );
+    assert!(!listed(&hub), "and it is not listed either");
+
+    // The device owner's session is closed too; the member's own is open.
+    set_owner(&mut hub, "mate");
+    assert!(!hub.ui_can_view_session(UI_CONN, "machine-1", "session-1", Some("/repo")));
+    set_owner(&mut hub, "owner");
+    assert!(hub.ui_can_view_session(UI_CONN, "machine-1", "session-1", Some("/repo")));
+    assert!(listed(&hub));
+}
+
 /// The service API asks an agent for a folder through the hub: the request is
 /// the device owner's `fs.mkdir`, only that machine may answer it, and an
 /// offline machine is a plain «no answer».

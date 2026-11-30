@@ -178,6 +178,9 @@ pub(crate) struct SharedRoot {
     pub root: String,
     /// `visibility='everyone'`: the device owner's own sessions are open too.
     pub everyone: bool,
+    /// `visibility='own'`: the share opens nobody's sessions but the viewer's
+    /// own, and it wins over a broader share of the same folder.
+    pub own: bool,
     pub device_owner: Option<String>,
 }
 
@@ -229,6 +232,7 @@ impl BoardScope {
                         && s.owner_user_id.as_deref() == Some(self.user_id.as_str()))
                     || (!s.cwd.is_empty()
                         && !self.denied(&s.machine_id, &s.cwd)
+                        && !self.own_only(&s.machine_id, &s.cwd)
                         && self.shared_roots.iter().any(|share| {
                             share.machine_id == s.machine_id
                                 && path_is_within(&s.cwd, &share.root)
@@ -246,6 +250,14 @@ impl BoardScope {
             mine
         } else {
             vec![]
+        })
+    }
+
+    /// Is the session's folder inside an `own` share, where only the viewer's
+    /// own sessions show (the `own_roots` rule of `session_visible`)?
+    fn own_only(&self, machine_id: &str, cwd: &str) -> bool {
+        self.shared_roots.iter().any(|share| {
+            share.own && share.machine_id == machine_id && path_is_within(cwd, &share.root)
         })
     }
 
@@ -567,7 +579,8 @@ impl WorkspaceStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT ps.machine_id,ps.root,\
-                            CASE WHEN ps.restricted=1 \
+                            CASE WHEN ps.visibility='own' THEN 'own' \
+                                 WHEN ps.restricted=1 \
                                  THEN 'everyone' ELSE COALESCE(ps.visibility,'team') END,\
                             d.owner_user_id \
                      FROM project_shares ps \
@@ -581,10 +594,12 @@ impl WorkspaceStore {
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map(params![user_id], |r| {
+                    let visibility = r.get::<_, String>(2)?;
                     Ok(SharedRoot {
                         machine_id: r.get(0)?,
                         root: r.get(1)?,
-                        everyone: r.get::<_, String>(2)? == "everyone",
+                        everyone: visibility == "everyone",
+                        own: visibility == "own",
                         device_owner: r.get(3)?,
                     })
                 })
@@ -1102,6 +1117,54 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, vec!["crd_a", "crd_devown", "crd_noone"]);
+        // `own` closes the root to everything but the member's own work —
+        // a teammate's card (crd_a) included, as `session_visible` does.
+        seed_card(&s, "crd_mine", Some("member"), "m1", "in_progress");
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE project_shares SET visibility='own' WHERE project_share_id='ps1'",
+                [],
+            )
+            .unwrap();
+        }
+        let member = s.board_scope("member", false).unwrap();
+        let ids: Vec<String> = s.board(&member, &any_filter(), &rm).unwrap()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["cardId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["crd_mine"]);
+        // A list on an `own` share does not turn it into a room here either.
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE project_shares SET restricted=1 WHERE project_share_id='ps1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_share_members VALUES('ps1','member','member',1)",
+                [],
+            )
+            .unwrap();
+        }
+        let listed = s.board_scope("member", false).unwrap();
+        let ids: Vec<String> = s.board(&listed, &any_filter(), &rm).unwrap()["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["cardId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["crd_mine"]);
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute("DELETE FROM project_share_members", [])
+                .unwrap();
+            conn.execute("UPDATE project_shares SET restricted=0", [])
+                .unwrap();
+        }
         {
             let conn = s.conn.lock().unwrap();
             conn.execute(

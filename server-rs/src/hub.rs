@@ -7800,6 +7800,7 @@ impl Hub {
             let device_owner = self.workspaces.device_owner(machine_id).ok().flatten();
             if !session_visible(
                 &machine_access,
+                &access.user_id,
                 self.session_owner(machine_id, session_id),
                 device_owner.as_deref(),
                 path.as_deref(),
@@ -7851,6 +7852,7 @@ impl Hub {
                     let sid = s.get("sessionId").and_then(Value::as_str).unwrap_or("");
                     if !session_visible(
                         &machine_access,
+                        &access.user_id,
                         self.session_owner(&machine_id, sid),
                         device_owner.as_deref(),
                         cwd,

@@ -106,7 +106,7 @@ export const teamApi = {
   assign: (workspaceId: string, managerUserId: string, targetKind: 'member' | 'project', targetId: string) =>
     apiJson<void>(`/api/workspaces/${workspaceId}/assignments`, { method: 'POST', body: JSON.stringify({ managerUserId, targetKind, targetId }) }),
   projects: (workspaceId: string) => apiJson<{ projects: ProjectShare[] }>(`/api/workspaces/${workspaceId}/projects`),
-  shareProject: (workspaceId: string, machineId: string, root: string, name: string, access: 'view' | 'control' = 'view', visibility?: 'team' | 'everyone') =>
+  shareProject: (workspaceId: string, machineId: string, root: string, name: string, access: 'view' | 'control' = 'view', visibility?: 'team' | 'everyone' | 'own') =>
     apiJson<ProjectShare>(`/api/workspaces/${workspaceId}/projects`, { method: 'POST', body: JSON.stringify({ machineId, root, name, access, ...(visibility ? { visibility } : {}) }) }),
   removeProject: (workspaceId: string, shareId: string) =>
     apiJson<void>(`/api/workspaces/${workspaceId}/projects/${shareId}`, { method: 'DELETE', body: '{}' }),

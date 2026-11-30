@@ -984,11 +984,17 @@ without opening it all at once. Four moving parts, all in `server-rs/`:
    **owned by the member**. The daemon authenticates with
    `CC_REMOTE_PROVISIONER_TOKEN`, a **separate credential class** from the
    fleet token: the hub refuses to enable the routes if the two are equal.
-4. **Project visibility `team | everyone`** on `project_shares`. `team` (the
-   default, the employee model) keeps the device owner's own sessions under a
-   control-shared root private; `everyone` shows them — the shape of a
-   community team working on one sandbox. `machine_access.open_roots` /
-   `session_visible` apply it per cwd.
+4. **Project visibility `team | everyone | own`** on `project_shares`. `team`
+   (the default, the employee model) keeps the device owner's own sessions
+   under a control-shared root private; `everyone` shows them — the shape of a
+   community team working on one sandbox; `own` shows each member only the
+   sessions they started themselves (a team whose members must not read or
+   drive each other's work on one machine). `own` is the most private rule and
+   wins over a broader share of the same folder, and a list on an `own` share
+   does not turn it into a room. `machine_access.open_roots` / `own_roots` and
+   `session_visible` apply it per cwd; the board mirrors it. Workspace owners
+   and managers keep their wider session list; on the board the share opens
+   nobody's cards but their own to them too.
 
 Cross-cutting: a `kind: sandbox` machine is **not** pinned to Codex any more
 (24.09.2026): its owner logs into Claude or Codex from «Начало» like on any
