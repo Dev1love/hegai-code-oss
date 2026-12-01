@@ -6047,57 +6047,207 @@ fn a_members_folder_is_audited_with_actor_cwd_and_name() {
     assert_eq!(row["metadata"]["path"], "newdir");
 }
 
+/// The rows of one audited action, as the owner of `workspace` reads them.
+fn audited(hub: &Hub, actor: &str, workspace: &str, action: &str) -> Vec<Value> {
+    hub.workspaces
+        .audit_page(actor, workspace, Some(action), None)
+        .unwrap()
+}
+
 /// «Who started this, and who typed that?» A teammate's start, each turn
 /// they type and each tool answer land in the team's audit log with the
-/// actor, the run and the folder — and never with what they typed.
+/// actor, the session and the folder — and never with what they typed.
 #[test]
 fn a_members_start_input_and_tool_answer_are_audited_without_the_text() {
     let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
     seat_as_team_member(&mut hub);
+    let wid = hub.ui_access[&UI_CONN].workspace_id.clone();
     hub.new_session(
         UI_CONN,
         &json!({"machineId":"machine-1","cwd":"/repo/app","message":"first prompt"}),
     );
     let run_id = hub.runs.keys().next().expect("the run starts").clone();
-    hub.on_ui_msg(
-        UI_CONN,
-        json!({"type":"input","runId":run_id,"text":"typed secret 12345"}),
-    );
-    hub.on_ui_msg(
-        UI_CONN,
-        json!({"type":"tool_decision","runId":run_id,"requestId":"req-9","allow":true}),
-    );
-
-    let wid = hub.ui_access[&UI_CONN].workspace_id.clone();
-    let events = hub.workspaces.audit_events("mate", &wid).unwrap();
-    let row = |action: &str| {
-        events
-            .iter()
-            .find(|e| e["action"] == action)
-            .unwrap_or_else(|| panic!("{action} is audited"))
-            .clone()
-    };
-    let started = row("session.started");
-    assert_eq!(started["actorUserId"], "owner");
-    assert_eq!(started["targetId"], run_id.as_str());
-    assert_eq!(started["metadata"]["machineId"], "machine-1");
-    assert_eq!(started["metadata"]["cwd"], "/repo/app");
-    let input = row("run.input");
-    assert_eq!(input["actorUserId"], "owner");
-    assert_eq!(input["metadata"]["chars"], 18);
-    let decision = row("run.tool_decision");
-    assert_eq!(decision["metadata"]["requestId"], "req-9");
-    assert_eq!(decision["metadata"]["allow"], true);
-    assert_eq!(
-        decision["metadata"]["pending"], false,
-        "an answer to a request the run was not waiting on says so"
-    );
-    let all = serde_json::to_string(&events).unwrap();
     assert!(
-        !all.contains("typed secret"),
-        "the turn's text stays out of the log"
+        audited(&hub, "mate", &wid, "session.started").is_empty(),
+        "nothing has started until the agent names the session"
     );
-    assert!(!all.contains("first prompt"), "so does the first prompt");
+    session_started(&mut hub, &run_id, "fresh-1");
+    // A run that changes its id is not a second start.
+    session_started(&mut hub, &run_id, "fresh-1");
+    for text in ["typed secret 12345", "  "] {
+        hub.on_ui_msg(UI_CONN, json!({"type":"input","runId":run_id,"text":text}));
+    }
+    let long = "r".repeat(100_000);
+    for (request, allow) in [("req-9", json!(true)), (long.as_str(), json!("yes"))] {
+        hub.on_ui_msg(
+            UI_CONN,
+            json!({"type":"tool_decision","runId":run_id,"requestId":request,"allow":allow}),
+        );
+    }
+
+    let started = audited(&hub, "mate", &wid, "session.started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["actorUserId"], "owner");
+    assert_eq!(started[0]["targetKind"], "session");
+    assert_eq!(started[0]["targetId"], "fresh-1");
+    assert_eq!(
+        started[0]["metadata"],
+        json!({"machineId":"machine-1","runId":run_id,"cwd":"/repo/app","source":"codex"}),
+        "what was not chosen is absent"
+    );
+    let inputs = audited(&hub, "mate", &wid, "run.input");
+    assert_eq!(
+        inputs.len(),
+        2,
+        "the first prompt and the turn, not the blank"
+    );
+    for (chars, session) in [(12, Value::Null), (18, json!("fresh-1"))] {
+        let row = inputs
+            .iter()
+            .find(|e| e["metadata"]["chars"] == chars)
+            .expect("the turn is audited");
+        assert_eq!(row["actorUserId"], "owner");
+        assert_eq!(row["targetId"], run_id.as_str());
+        assert_eq!(row["metadata"]["sessionId"], session);
+    }
+    let decisions = audited(&hub, "mate", &wid, "run.tool_decision");
+    assert_eq!(decisions.len(), 2);
+    for e in &decisions {
+        let asked = e["metadata"]["requestId"].as_str().unwrap();
+        assert!(asked == "req-9" || asked.len() == 128, "ids are bounded");
+        assert_eq!(e["metadata"]["allow"], asked == "req-9");
+    }
+    let all = serde_json::to_string(&[inputs, decisions, started]).unwrap();
+    assert!(!all.contains("typed secret") && !all.contains("first prompt"));
+}
+
+/// What is logged is what the agent is told: anything but `true` is a refusal
+/// on both sides.
+#[test]
+fn a_non_boolean_answer_is_sent_as_the_refusal_it_is_logged_as() {
+    let (mut hub, _ui_rx, mut agent_rx) = test_hub(session(None));
+    open(&mut hub, false);
+    let run_id = hub.runs.keys().next().unwrap().clone();
+    drain(&mut agent_rx);
+    hub.on_ui_msg(
+        UI_CONN,
+        json!({"type":"tool_decision","runId":run_id,"requestId":"q","allow":"true"}),
+    );
+    let sent = drain(&mut agent_rx);
+    assert_eq!(
+        sent.iter().find(|m| m["type"] == "tool_decision").unwrap()["allow"],
+        false
+    );
+}
+
+/// A start the agent refuses made no session, so it leaves no start.
+#[test]
+fn a_refused_start_is_not_audited_as_one() {
+    let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+    hub.new_session(UI_CONN, &json!({"machineId":"machine-1","cwd":"/repo"}));
+    let run_id = hub.runs.keys().next().unwrap().clone();
+    hub.fail_run(&run_id, "no such runtime");
+    assert!(hub.pending_starts.is_empty());
+    session_started(&mut hub, &run_id, "late-1");
+    assert!(audited(&hub, "owner", "personal:owner", "session.started").is_empty());
+}
+
+/// `session_started` can be lost with the agent's socket; the origin it replays
+/// on reconnect names the session too. Either way, one row.
+#[test]
+fn a_start_named_only_after_a_reconnect_is_audited_once() {
+    let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+    hub.new_session(UI_CONN, &json!({"machineId":"machine-1","cwd":"/repo"}));
+    let run_id = hub.runs.keys().next().unwrap().clone();
+    hub.on_agent_msg(
+        AGENT_CONN,
+        json!({"type":"session_origin","runId":run_id,"sessionId":"fresh-1"}),
+    );
+    let rows = audited(&hub, "owner", "personal:owner", "session.started");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["targetId"], "fresh-1");
+    session_started(&mut hub, &run_id, "fresh-1");
+    let rows = audited(&hub, "owner", "personal:owner", "session.started");
+    assert_eq!(rows.len(), 1, "the late frame is not a second start");
+}
+
+/// A device owner with no personal workspace left has no log of their own: what
+/// they do on their own machine must not land in whatever team they are in.
+#[test]
+fn an_owners_own_work_is_not_audited_into_a_team() {
+    let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+    let ws = hub.workspaces.clone();
+    ws.ensure_user("mate", "mate@example.com", None).unwrap();
+    ws.activate_access("mate", "tests").unwrap();
+    let team = ws.create_organization("mate", "Team", "mate").unwrap();
+    let wid = team["workspaceId"].as_str().unwrap();
+    let invite = ws
+        .invite("mate", wid, "owner@example.com", "member")
+        .unwrap();
+    ws.accept_invitation("owner", invite["token"].as_str().unwrap())
+        .unwrap();
+    ws.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE workspaces SET kind='organization' WHERE workspace_id='personal:owner'",
+            [],
+        )
+        .unwrap();
+    let access = ws.ui_access("owner", Some(wid), false).unwrap();
+    assert_eq!(access.workspace_id, wid);
+    hub.ui_access.insert(UI_CONN, access);
+    hub.new_session(
+        UI_CONN,
+        &json!({"machineId":"machine-1","cwd":"/home/owner/private","message":"hi"}),
+    );
+    let run_id = hub.runs.keys().next().expect("the run starts").clone();
+    session_started(&mut hub, &run_id, "own-1");
+    hub.on_ui_msg(
+        UI_CONN,
+        json!({"type":"tool_decision","runId":run_id,"requestId":"q","allow":true}),
+    );
+    for action in ["session.started", "run.input", "run.tool_decision"] {
+        assert!(audited(&hub, "mate", wid, action).is_empty(), "{action}");
+    }
+}
+
+/// On a private machine the agent acts on the envelope and ignores the clear
+/// copies beside it, so the log keeps neither as fact.
+#[test]
+fn sealed_starts_and_answers_are_audited_without_their_clear_copies() {
+    let (mut hub, _ui_rx, _agent_rx) = private_hub();
+    hub.on_ui_msg(
+        UI_CONN,
+        json!({"type":"new_session","machineId":"machine-1","cwd":"/work/secret-project",
+               "model":"gpt-x","permissionMode":"plan",
+               "e2e":envelope("first"),"turnE2e":envelope("turn")}),
+    );
+    let run_id = hub.runs.keys().next().unwrap().clone();
+    session_started(&mut hub, &run_id, "private-1");
+    hub.on_ui_msg(
+        UI_CONN,
+        json!({"type":"tool_decision","runId":run_id,"requestId":"q1","allow":false,
+               "e2e":envelope("ans")}),
+    );
+    let one = |action: &str| {
+        let rows = audited(&hub, "owner", "personal:owner", action);
+        assert_eq!(rows.len(), 1, "{action}");
+        rows[0].clone()
+    };
+    assert_eq!(
+        one("session.started")["metadata"],
+        json!({"machineId":"machine-1","runId":run_id,"sealed":true})
+    );
+    assert_eq!(
+        one("run.input")["metadata"],
+        json!({"machineId":"machine-1","sealed":true})
+    );
+    assert_eq!(
+        one("run.tool_decision")["metadata"],
+        json!({"machineId":"machine-1","sessionId":"private-1","requestId":"q1",
+               "allow":null,"sealed":true})
+    );
 }
 
 /// A first message may ride the open itself: it is a typed turn, so it is
@@ -6108,12 +6258,7 @@ fn a_message_sent_with_the_open_is_audited_as_a_turn() {
         let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
         hub.open_run(UI_CONN, &v, false);
         assert_eq!(hub.runs.len(), 1, "the session opens");
-        hub.workspaces
-            .audit_events("owner", "personal:owner")
-            .unwrap()
-            .into_iter()
-            .filter(|e| e["action"] == "run.input")
-            .collect::<Vec<_>>()
+        audited(&hub, "owner", "personal:owner", "run.input")
     };
     assert!(turns(json!({"machineId":"machine-1","sessionId":"session-1"})).is_empty());
     let rows =
@@ -9572,13 +9717,7 @@ fn plaintext_input_to_a_private_machine_is_refused_and_sealed_input_is_forwarded
     assert_eq!(turn["text"], "");
     // The sealed turn is audited as one, with no size the hub cannot know; the
     // refused plaintext left no row.
-    let rows: Vec<Value> = hub
-        .workspaces
-        .audit_events("owner", "personal:owner")
-        .unwrap()
-        .into_iter()
-        .filter(|e| e["action"] == "run.input")
-        .collect();
+    let rows = audited(&hub, "owner", "personal:owner", "run.input");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["metadata"]["sealed"], true);
     assert!(rows[0]["metadata"].get("chars").is_none());
@@ -10002,24 +10141,19 @@ mod watch_push {
         r.text = Some("carry on".into());
         hub.handle_push_action(r).unwrap();
 
-        let events = hub
-            .workspaces
-            .audit_events("owner", "personal:owner")
-            .unwrap();
         let row = |action: &str| {
-            events
-                .iter()
-                .find(|e| e["action"] == action)
-                .unwrap_or_else(|| panic!("{action} is audited"))
+            let rows = audited(&hub, "owner", "personal:owner", action);
+            assert_eq!(rows.len(), 1, "{action}");
+            rows[0].clone()
         };
         let decision = row("run.tool_decision");
         assert_eq!(decision["actorUserId"], "owner");
         assert_eq!(decision["targetId"], run_id.as_str());
         assert_eq!(decision["metadata"]["requestId"], "req-1");
         assert_eq!(decision["metadata"]["allow"], true);
-        assert_eq!(decision["metadata"]["pending"], true);
-        assert_eq!(row("run.input")["metadata"]["chars"], 8);
-        assert!(!serde_json::to_string(&events).unwrap().contains("carry on"));
+        let reply = row("run.input");
+        assert_eq!(reply["metadata"]["chars"], 8);
+        assert!(!reply.to_string().contains("carry on"));
     }
 
     #[test]
@@ -10878,6 +11012,18 @@ mod watch_push {
             sent.iter().find(|m| m["type"] == "input").unwrap()["runId"],
             run_id.as_str()
         );
+        // Both replies are audited: the one that resumed the session too.
+        let rows = audited(&hub, "owner", "personal:owner", "run.input");
+        for chars in [5, 4] {
+            let row = rows
+                .iter()
+                .find(|e| e["metadata"]["chars"] == chars)
+                .expect("the reply is audited");
+            assert_eq!(row["actorUserId"], "owner");
+            assert_eq!(row["targetId"], run_id.as_str());
+            assert_eq!(row["metadata"]["sessionId"], "session-1");
+        }
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]

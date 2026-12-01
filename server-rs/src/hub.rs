@@ -1288,6 +1288,9 @@ struct Hub {
     /// The last idle-push digest per session (`"machine::session"`), for the
     /// watch inbox. Bounded by `WATCH_DIGESTS_MAX`; lost on a restart.
     watch_digests: HashMap<String, WatchDigest>,
+    /// run id -> who asked for a new session and how, until the agent names it
+    /// (`session.started` in the audit log). Not kept across a hub restart.
+    pending_starts: HashMap<String, (UiAccess, Value)>,
     /// Live Activity tokens and aggregation (`live_activity.rs`).
     live: crate::live_activity::LiveRegistry,
     /// Some run's state moved since the Live Activity snapshots were taken.
@@ -1578,6 +1581,7 @@ impl Hub {
             push_devices: HashMap::new(),
             watch_cfg: None,
             watch_digests: HashMap::new(),
+            pending_starts: HashMap::new(),
             live,
             live_dirty: Cell::new(true),
             live_grace_until_ms: now_ms() + LIVE_START_GRACE_MS,
@@ -5492,12 +5496,9 @@ impl Hub {
 
         // A message may ride the open itself: it is a typed turn like any other.
         let sealed = sealed_turn(v);
-        let typed = if sealed.is_some() {
-            Some(None)
-        } else {
-            let size = turn_size(message.as_deref(), images.as_ref(), files.as_ref());
-            let has_text = message.as_deref().is_some_and(|m| !m.trim().is_empty());
-            (has_text || size.1 > 0 || size.2 > 0).then_some(Some(size))
+        let typed = match &sealed {
+            Some(_) => Some(json!({"sealed": true})),
+            None => turn_size(message.as_deref(), images.as_ref(), files.as_ref()),
         };
         let spec = ResumeSpec {
             sealed,
@@ -5532,8 +5533,8 @@ impl Hub {
                 json!({"machineId": machine_id, "runId": run_id}),
             );
         }
-        if let (Some(size), Some(access)) = (typed, self.ui_access.get(&conn)) {
-            self.audit_input(access, &machine_id, &run_id, size);
+        if let Some(access) = self.ui_access.get(&conn) {
+            self.audit_input(access, &machine_id, &run_id, typed);
         }
     }
 
@@ -5994,7 +5995,8 @@ impl Hub {
         }
     }
 
-    /// `audit_ui` for a person without a socket (a push or watch action).
+    /// An audit row for a person; `audit_ui` is the same for whoever is behind a
+    /// socket.
     fn audit_as(&self, access: &UiAccess, action: &str, kind: &str, target: &str, meta: Value) {
         // What someone does on their OWN machine goes to their personal
         // log, whichever workspace the socket landed in. A team owner
@@ -6008,10 +6010,21 @@ impl Hub {
             .and_then(Value::as_str)
             .and_then(|m| self.workspaces.device_owner(m).ok().flatten())
             .is_some_and(|owner| owner == access.user_id);
-        let workspace = own_machine
+        let personal = own_machine
             .then(|| self.workspaces.personal_workspace_of(&access.user_id))
-            .flatten()
-            .unwrap_or_else(|| access.workspace_id.clone());
+            .flatten();
+        // No personal log to keep it in: ordinary work on one's own machine is
+        // not written to a team instead.
+        if own_machine
+            && personal.is_none()
+            && matches!(
+                action,
+                "session.started" | "run.input" | "run.tool_decision"
+            )
+        {
+            return;
+        }
+        let workspace = personal.unwrap_or_else(|| access.workspace_id.clone());
         if let Err(e) =
             self.workspaces
                 .audit(&workspace, &access.user_id, action, kind, target, &meta)
@@ -6106,15 +6119,6 @@ impl Hub {
             self.machine_offers_bypass(&machine_id, source.as_deref()),
         );
         let (owner_user_id, owner_name) = self.ui_owner(conn);
-        // Who started what, where and in which mode — the question a team owner
-        // asks after the fact. The prompt itself stays in the transcript only.
-        let started = json!({
-            "machineId": machine_id,
-            "cwd": cwd,
-            "source": source,
-            "permissionMode": permission_mode,
-            "model": model,
-        });
         let spec = SpawnSpec {
             sealed: sealed_turn(v),
             machine_id,
@@ -6137,64 +6141,45 @@ impl Hub {
             attach: Some(conn),
             run_by: self.ui_run_by(conn),
         };
-        match self.spawn_session(spec) {
-            Ok(run_id) => self.audit_ui(conn, "session.started", "run", &run_id, started),
-            Err(message) => self.send_to(conn, &json!({"type":"error","message":message})),
+        if let Err(message) = self.spawn_session(spec) {
+            self.send_to(conn, &json!({"type":"error","message":message}));
         }
     }
 
-    /// One audit row per turn typed into a run: who, which run and session,
-    /// how much — never the text, which lives in the transcript. `size` is
-    /// (characters, images, files); `None` = a sealed turn the hub cannot read.
-    fn audit_input(
-        &self,
-        access: &UiAccess,
-        machine_id: &str,
-        run_id: &str,
-        size: Option<(usize, usize, usize)>,
-    ) {
-        let session_id = self.runs.get(run_id).map(|r| r.session_id.as_str());
-        let mut meta = json!({
-            "machineId": machine_id,
-            "sessionId": session_id.unwrap_or_default(),
-        });
-        match size {
-            Some((chars, images, files)) => {
-                meta["chars"] = json!(chars);
-                meta["images"] = json!(images);
-                meta["files"] = json!(files);
-            }
-            None => meta["sealed"] = json!(true),
+    /// One audit row per turn a person typed: who, which run and session, how
+    /// much (`turn_size`) — never the text, which lives in the transcript.
+    fn audit_input(&self, access: &UiAccess, machine_id: &str, run_id: &str, typed: Option<Value>) {
+        let Some(mut meta) = typed else { return };
+        meta["machineId"] = json!(machine_id);
+        if let Some(run) = self.runs.get(run_id).filter(|r| !r.session_id.is_empty()) {
+            meta["sessionId"] = json!(run.session_id);
         }
         self.audit_as(access, "run.input", "run", run_id, meta);
     }
 
     /// One audit row per answer to a tool card: any viewer who may drive the
-    /// run may answer, so who allowed a command is worth a row of its own.
-    /// `pending` says whether the run was waiting on that very request.
+    /// run may answer. `allow: None` = sealed: the agent acts on the answer in
+    /// the envelope, so a clear one beside it must not be recorded as given.
     fn audit_decision(
         &self,
         access: &UiAccess,
         machine_id: &str,
         run_id: &str,
         request_id: &str,
-        allow: bool,
+        allow: Option<bool>,
     ) {
-        let run = self.runs.get(run_id);
-        let pending = run.and_then(|r| r.pending_request_id.as_deref()) == Some(request_id);
-        self.audit_as(
-            access,
-            "run.tool_decision",
-            "run",
-            run_id,
-            json!({
-                "machineId": machine_id,
-                "sessionId": run.map(|r| r.session_id.as_str()).unwrap_or_default(),
-                "requestId": request_id,
-                "allow": allow,
-                "pending": pending,
-            }),
-        );
+        let mut meta = json!({
+            "machineId": machine_id,
+            "requestId": request_id.chars().take(128).collect::<String>(),
+            "allow": allow,
+        });
+        if allow.is_none() {
+            meta["sealed"] = json!(true);
+        }
+        if let Some(run) = self.runs.get(run_id).filter(|r| !r.session_id.is_empty()) {
+            meta["sessionId"] = json!(run.session_id);
+        }
+        self.audit_as(access, "run.tool_decision", "run", run_id, meta);
     }
 
     /// Birth of a run, with every authorization question already settled.
@@ -6382,6 +6367,27 @@ impl Hub {
                 source: source.clone(),
             },
         );
+        let typed = match &sealed {
+            Some(_) => Some(json!({"sealed": true})),
+            None => turn_size(user_text, images.as_ref(), files.as_ref()),
+        };
+        let mut started = json!({"machineId":machine_id,"runId":run_id});
+        // Sealed: the agent replaces these with the envelope's, so the clear
+        // copies are neither true nor ours to keep (docs/E2EE.md).
+        if private || sealed.is_some() {
+            started["sealed"] = json!(true);
+        } else {
+            started["cwd"] = json!(cwd.chars().take(512).collect::<String>());
+            for (key, value) in [
+                ("source", &source),
+                ("permissionMode", &permission_mode),
+                ("model", &model),
+            ] {
+                if let Some(value) = value {
+                    started[key] = json!(value);
+                }
+            }
+        }
         let mut cmd = json!({"type":"new_session","runId":run_id,"cwd":cwd});
         if require_gateway {
             cmd["requireGateway"] = json!(true);
@@ -6414,6 +6420,13 @@ impl Hub {
             cmd["files"] = fs;
         }
         self.send_to_agent(&machine_id, &cmd);
+        // A person's start is recorded when the agent accepts it and names the
+        // session (`audit_started`): a start it refuses made none.
+        if let Some(access) = attach.and_then(|c| self.ui_access.get(&c)).cloned() {
+            self.audit_input(&access, &machine_id, &run_id, typed);
+            self.pending_starts
+                .insert(run_id.clone(), (access, started));
+        }
         // Attach the browser to the run immediately via the empty-id `opened`.
         if let Some(conn) = attach {
             self.send_to(
@@ -6533,7 +6546,8 @@ impl Hub {
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
                 if let Some(access) = self.ui_access.get(&conn) {
-                    self.audit_input(access, &machine_id, &run_id, None);
+                    let typed = Some(json!({"sealed": true}));
+                    self.audit_input(access, &machine_id, &run_id, typed);
                 }
             }
             "input" if self.machine_private(&machine_id) => {
@@ -6581,12 +6595,12 @@ impl Hub {
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
                 if let Some(access) = self.ui_access.get(&conn) {
-                    let size = turn_size(
+                    let typed = turn_size(
                         v.get("text").and_then(Value::as_str),
                         input.get("images"),
                         input.get("files"),
                     );
-                    self.audit_input(access, &machine_id, &run_id, Some(size));
+                    self.audit_input(access, &machine_id, &run_id, typed);
                 }
                 if let Some(text) = v.get("text").and_then(Value::as_str) {
                     self.note_user_text(&run_id, text);
@@ -6621,10 +6635,12 @@ impl Hub {
                     );
                     return;
                 }
+                // Read once: what is logged is what the agent is sent.
+                let allow = v.get("allow").and_then(Value::as_bool).unwrap_or(false);
                 let mut decision = json!({
                         "type":"tool_decision",
                         "requestId": v.get("requestId").cloned().unwrap_or(Value::Null),
-                        "allow": v.get("allow").cloned().unwrap_or(Value::Bool(false)),
+                        "allow": allow,
                         // Carries an AskUserQuestion answer / approved-plan selection back
                         // to the SDK. clean() strips it when null so zod's optional (T |
                         // absent, never null) stays satisfied.
@@ -6653,7 +6669,7 @@ impl Hub {
                         &machine_id,
                         &run_id,
                         v.get("requestId").and_then(Value::as_str).unwrap_or(""),
-                        v.get("allow").and_then(Value::as_bool).unwrap_or(false),
+                        sealed_turn(v).is_none().then_some(allow),
                     );
                 }
                 // Forget the pending approval and tell the other viewers.
@@ -6734,6 +6750,7 @@ impl Hub {
     }
 
     fn release_run(&mut self, run_id: &str) {
+        self.pending_starts.remove(run_id);
         // Whatever the reason for the release, this run is no longer a candidate
         // for re-adoption — drop it from the orphan list so the map can't leak.
         self.orphaned_runs.remove(run_id);
