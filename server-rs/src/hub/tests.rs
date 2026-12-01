@@ -6152,6 +6152,71 @@ fn a_refused_start_is_not_audited_as_one() {
     assert!(audited(&hub, "owner", "personal:owner", "session.started").is_empty());
 }
 
+/// A tool session acts as the person it was minted for; its rows say so, theirs
+/// do not — an ordinary sign-in has a label too, and it is not one.
+#[test]
+fn a_tool_sessions_rows_say_so() {
+    let (mut hub, _ui_rx, _agent_rx) = test_hub(session(None));
+    let token = hub
+        .workspaces
+        .mint_tool_session("owner", 60_000, "check")
+        .unwrap();
+    let hash = crate::workspace::hash_token(&token);
+    let run_of = |hub: &mut Hub, label: &str| {
+        hub.workspaces
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE auth_sessions SET label=?1 WHERE token_hash=?2",
+                [label, &hash],
+            )
+            .unwrap();
+        hub.ui_sessions.insert(UI_CONN, hash.clone());
+        hub.new_session(
+            UI_CONN,
+            &json!({"machineId":"machine-1","cwd":"/repo","message":"one"}),
+        );
+        let run_id = hub
+            .runs
+            .iter()
+            .find(|(_, r)| r.session_id.is_empty())
+            .unwrap()
+            .0
+            .clone();
+        session_started(hub, &run_id, &format!("{label}-session"));
+        hub.on_ui_msg(UI_CONN, json!({"type":"input","runId":run_id,"text":"two"}));
+        hub.on_ui_msg(
+            UI_CONN,
+            json!({"type":"tool_decision","runId":run_id,"requestId":"q","allow":true}),
+        );
+        hub.on_ui_msg(UI_CONN, json!({"type":"interrupt","runId":run_id}));
+        run_id
+    };
+    let tool = run_of(&mut hub, "tool:check");
+    let person = run_of(&mut hub, "Chrome · macOS");
+    let mut rows: Vec<Value> = Vec::new();
+    for action in [
+        "session.started",
+        "run.input",
+        "run.tool_decision",
+        "run.interrupted",
+    ] {
+        rows.extend(audited(&hub, "owner", "personal:owner", action));
+    }
+    // One start, two turns, one answer, one stop — each.
+    for (run_id, via) in [(tool, json!("tool:check")), (person, Value::Null)] {
+        let own: Vec<_> = rows
+            .iter()
+            .filter(|e| e.to_string().contains(&run_id))
+            .collect();
+        assert_eq!(own.len(), 5);
+        for e in own {
+            assert_eq!(e["metadata"]["via"], via, "{}", e["action"]);
+        }
+    }
+}
+
 /// `session_started` can be lost with the agent's socket; the origin it replays
 /// on reconnect names the session too. Either way, one row.
 #[test]

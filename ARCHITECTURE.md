@@ -903,7 +903,9 @@ card). On a private machine the agent acts on the envelope, so these rows say
 `sealed` instead of repeating the clear copies. Turns and answers stay out of the
 default feed (`GET /api/workspaces/{id}/audit`, 250 rows) and are read with
 `?action=`; `?before=<createdAt>` pages back. Answers the agent gives by itself
-(`CC_REMOTE_AUTO_APPROVE`) never reach the hub and are not in it. The community rollout
+(`CC_REMOTE_AUTO_APPROVE`) never reach the hub and are not in it. Rows written for
+a socket opened with a tool session (`mint-tool-session`) carry its label as
+`via: "tool:<note>"`, so they are told from what the person did themselves. The community rollout
 added on top of them: `user_access` behind a single gate, self-serve teams,
 hub-managed gateway seats and a sandbox provisioning queue (next section). MFA
 is not there; Postgres is still open. Claude itself authenticates with your

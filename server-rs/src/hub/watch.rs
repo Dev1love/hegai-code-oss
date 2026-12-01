@@ -301,6 +301,7 @@ impl Hub {
                     &req.run_id,
                     &d.request_id,
                     Some(d.allow),
+                    None,
                 );
                 self.settle_tool_request(&req.run_id, Some(d.request_id));
             }

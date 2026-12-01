@@ -5533,9 +5533,7 @@ impl Hub {
                 json!({"machineId": machine_id, "runId": run_id}),
             );
         }
-        if let Some(access) = self.ui_access.get(&conn) {
-            self.audit_input(access, &machine_id, &run_id, typed);
-        }
+        self.audit_typed(conn, &machine_id, &run_id, typed);
     }
 
     /// Resume an existing session as a new run, with the viewer's own
@@ -5989,9 +5987,24 @@ impl Hub {
             .retain(|_, (_, user)| workspaces.support_gate(user));
     }
 
-    fn audit_ui(&self, conn: ConnId, action: &str, kind: &str, target: &str, meta: Value) {
+    fn audit_ui(&self, conn: ConnId, action: &str, kind: &str, target: &str, mut meta: Value) {
         if let Some(access) = self.ui_access.get(&conn) {
+            self.mark_tool_session(conn, &mut meta);
             self.audit_as(access, action, kind, target, meta);
+        }
+    }
+
+    /// A tool session (`mint-tool-session`) acts as the person it was minted
+    /// for; `via` tells its rows from what they did themselves. Nobody can label
+    /// their own sign-in `tool:…` (`device_label` is a fixed vocabulary).
+    fn mark_tool_session(&self, conn: ConnId, meta: &mut Value) {
+        let label = self
+            .ui_sessions
+            .get(&conn)
+            .and_then(|s| self.workspaces.session_label(s))
+            .filter(|label| label.starts_with("tool:"));
+        if let Some(label) = label {
+            meta["via"] = json!(label);
         }
     }
 
@@ -6157,6 +6170,14 @@ impl Hub {
         self.audit_as(access, "run.input", "run", run_id, meta);
     }
 
+    /// `audit_input` for a turn that came over a socket.
+    fn audit_typed(&self, conn: ConnId, machine_id: &str, run_id: &str, typed: Option<Value>) {
+        if let (Some(access), Some(mut meta)) = (self.ui_access.get(&conn), typed) {
+            self.mark_tool_session(conn, &mut meta);
+            self.audit_input(access, machine_id, run_id, Some(meta));
+        }
+    }
+
     /// One audit row per answer to a tool card: any viewer who may drive the
     /// run may answer. `allow: None` = sealed: the agent acts on the answer in
     /// the envelope, so a clear one beside it must not be recorded as given.
@@ -6167,6 +6188,7 @@ impl Hub {
         run_id: &str,
         request_id: &str,
         allow: Option<bool>,
+        conn: Option<ConnId>,
     ) {
         let mut meta = json!({
             "machineId": machine_id,
@@ -6175,6 +6197,9 @@ impl Hub {
         });
         if allow.is_none() {
             meta["sealed"] = json!(true);
+        }
+        if let Some(conn) = conn {
+            self.mark_tool_session(conn, &mut meta);
         }
         if let Some(run) = self.runs.get(run_id).filter(|r| !r.session_id.is_empty()) {
             meta["sessionId"] = json!(run.session_id);
@@ -6422,10 +6447,13 @@ impl Hub {
         self.send_to_agent(&machine_id, &cmd);
         // A person's start is recorded when the agent accepts it and names the
         // session (`audit_started`): a start it refuses made none.
-        if let Some(access) = attach.and_then(|c| self.ui_access.get(&c)).cloned() {
-            self.audit_input(&access, &machine_id, &run_id, typed);
-            self.pending_starts
-                .insert(run_id.clone(), (access, started));
+        if let Some(conn) = attach {
+            self.audit_typed(conn, &machine_id, &run_id, typed);
+            self.mark_tool_session(conn, &mut started);
+            if let Some(access) = self.ui_access.get(&conn).cloned() {
+                self.pending_starts
+                    .insert(run_id.clone(), (access, started));
+            }
         }
         // Attach the browser to the run immediately via the empty-id `opened`.
         if let Some(conn) = attach {
@@ -6545,10 +6573,8 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
-                if let Some(access) = self.ui_access.get(&conn) {
-                    let typed = Some(json!({"sealed": true}));
-                    self.audit_input(access, &machine_id, &run_id, typed);
-                }
+                let typed = Some(json!({"sealed": true}));
+                self.audit_typed(conn, &machine_id, &run_id, typed);
             }
             "input" if self.machine_private(&machine_id) => {
                 if v.get("text")
@@ -6594,14 +6620,12 @@ impl Hub {
                 }
                 self.send_to_agent(&machine_id, &input);
                 self.announce_user_turn(&run_id, turn);
-                if let Some(access) = self.ui_access.get(&conn) {
-                    let typed = turn_size(
-                        v.get("text").and_then(Value::as_str),
-                        input.get("images"),
-                        input.get("files"),
-                    );
-                    self.audit_input(access, &machine_id, &run_id, typed);
-                }
+                let typed = turn_size(
+                    v.get("text").and_then(Value::as_str),
+                    input.get("images"),
+                    input.get("files"),
+                );
+                self.audit_typed(conn, &machine_id, &run_id, typed);
                 if let Some(text) = v.get("text").and_then(Value::as_str) {
                     self.note_user_text(&run_id, text);
                 }
@@ -6670,6 +6694,7 @@ impl Hub {
                         &run_id,
                         v.get("requestId").and_then(Value::as_str).unwrap_or(""),
                         sealed_turn(v).is_none().then_some(allow),
+                        Some(conn),
                     );
                 }
                 // Forget the pending approval and tell the other viewers.
